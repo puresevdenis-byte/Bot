@@ -1,0 +1,220 @@
+"""Manager Agent — orchestrates tasks, health checks, and subagent execution."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+import httpx
+from loguru import logger
+
+from manager.health import HealthChecker, HealthStatus
+from manager.intent import IntentRouter
+from manager.tasks import TaskStore
+
+if TYPE_CHECKING:
+    from messaging.models import IncomingMessage
+    from messaging.platforms.base import MessagingPlatform
+
+
+class ManagerAgent:
+    """Handles incoming Telegram messages and daily health checks."""
+
+    def __init__(
+        self,
+        platform: MessagingPlatform,
+        task_store: TaskStore,
+        local_server_url: str,
+        deepseek_api_key: str,
+        log_path: Path,
+        chat_id: str,
+    ) -> None:
+        self._platform = platform
+        self._store = task_store
+        self._local_url = local_server_url.rstrip("/")
+        self._chat_id = chat_id
+        self._intent_router = IntentRouter(deepseek_api_key=deepseek_api_key)
+        self._health_checker = HealthChecker(
+            local_server_url=local_server_url, log_path=log_path
+        )
+
+    async def handle_message(self, incoming: IncomingMessage) -> None:
+        intent = await self._intent_router.classify(incoming.text or "")
+        chat_id = incoming.chat_id
+
+        handlers = {
+            "LIST_TASKS": self._handle_list_tasks,
+            "ADD_TASK": self._handle_add_task,
+            "COMPLETE_TASK": self._handle_complete_task,
+            "EXECUTE_TASK": self._handle_execute_task,
+            "HEALTH_CHECK": self._handle_health_check,
+            "REPORT": self._handle_report,
+        }
+
+        handler = handlers.get(intent.name)
+        if handler:
+            await handler(chat_id, intent.params)
+        else:
+            await self._forward_to_claude(incoming)
+
+    # ── Intent handlers ────────────────────────────────────────────────────
+
+    async def _handle_list_tasks(self, chat_id: str, params: dict) -> None:
+        tasks = self._store.list()
+        if not tasks:
+            await self._platform.send_message(chat_id, "📋 Задач нет. Всё чисто!")
+            return
+        lines = ["📋 *Список задач:*\n"]
+        for i, task in enumerate(tasks, 1):
+            icon = {
+                "pending": "⏳",
+                "in_progress": "🔄",
+                "done": "✅",
+                "failed": "❌",
+                "pending_offline": "📵",
+            }.get(task.status, "•")
+            lines.append(f"{icon} *{i}.* [{task.priority}] {task.title}")
+        await self._platform.send_message(chat_id, "\n".join(lines))
+
+    async def _handle_add_task(self, chat_id: str, params: dict) -> None:
+        title = params.get("title", "").strip()
+        if not title:
+            await self._platform.send_message(chat_id, "❌ Не удалось распознать название задачи.")
+            return
+        priority = params.get("priority", "medium")
+        if priority not in ("low", "medium", "high"):
+            priority = "medium"
+        task = self._store.add(title=title, priority=priority, source="user")
+        await self._platform.send_message(
+            chat_id,
+            f"✅ Задача добавлена:\n*{task.title}* [{task.priority}]",
+        )
+
+    async def _handle_complete_task(self, chat_id: str, params: dict) -> None:
+        ref = str(params.get("ref", "")).strip()
+        task = self._store.resolve_ref(ref)
+        if not task:
+            await self._platform.send_message(chat_id, f"❌ Задача не найдена: {ref!r}")
+            return
+        self._store.update(task.id, status="done")
+        await self._platform.send_message(chat_id, f"✅ Выполнено: *{task.title}*")
+
+    async def _handle_execute_task(self, chat_id: str, params: dict) -> None:
+        ref = str(params.get("ref", "")).strip()
+        task = self._store.resolve_ref(ref)
+        if not task:
+            await self._platform.send_message(chat_id, f"❌ Задача не найдена: {ref!r}")
+            return
+        self._store.update(task.id, status="in_progress")
+        await self._platform.send_message(chat_id, f"🔄 Запускаю субагента: *{task.title}*")
+        try:
+            result = await self._call_local_server(task.title)
+            self._store.update(task.id, status="done", result=result[:500] if result else "ok")
+            await self._platform.send_message(
+                chat_id, f"✅ *{task.title}*\n\n{result[:1000] if result else 'Готово'}"
+            )
+        except Exception as e:
+            self._store.update(task.id, status="pending_offline", result=str(e))
+            await self._platform.send_message(
+                chat_id,
+                f"📵 Локальный сервер недоступен. Задача *{task.title}* переведена в `pending_offline`.",
+            )
+
+    async def _handle_health_check(self, chat_id: str, params: dict) -> None:
+        status = await self._health_checker.check()
+        msg = self._format_health(status)
+        await self._platform.send_message(chat_id, msg)
+
+    async def _handle_report(self, chat_id: str, params: dict) -> None:
+        await self.daily_check()
+
+    async def _forward_to_claude(self, incoming: IncomingMessage) -> None:
+        try:
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                resp = await client.post(
+                    f"{self._local_url}/v1/messages",
+                    json={
+                        "model": "claude-opus-4-7",
+                        "max_tokens": 1024,
+                        "messages": [{"role": "user", "content": incoming.text}],
+                    },
+                    headers={"Content-Type": "application/json"},
+                )
+                data = resp.json()
+                text = data.get("content", [{}])[0].get("text", "")
+                await self._platform.send_message(incoming.chat_id, text or "...")
+        except Exception as e:
+            logger.error("CLAUDE_FORWARD failed: {}", type(e).__name__)
+            await self._platform.send_message(
+                incoming.chat_id, "📵 Локальный сервер недоступен."
+            )
+
+    # ── Daily check ────────────────────────────────────────────────────────
+
+    async def daily_check(self) -> None:
+        """Run full health + task summary and send report to configured chat_id."""
+        health = await self._health_checker.check()
+
+        counts: dict[str, int] = {}
+        for status in ("pending", "in_progress", "done", "failed", "pending_offline"):
+            counts[status] = len(self._store.list(status=status))  # type: ignore
+
+        # Auto-create agent task if tunnel is down
+        if not health.tunnel_ok:
+            existing = self._store.resolve_ref("Восстановить соединение")
+            if not existing:
+                self._store.add(
+                    title="Восстановить соединение с локальным сервером",
+                    priority="high",
+                    source="agent",
+                )
+
+        today = datetime.now(timezone.utc).strftime("%-d %B")
+        tunnel_icon = "🟢" if health.tunnel_ok else "🔴"
+        tunnel_text = "онлайн" if health.tunnel_ok else f"недоступен ({health.error or 'timeout'})"
+
+        pending_tasks = self._store.list(status="pending")
+        task_lines = [f"• [{t.priority}] {t.title}" for t in pending_tasks]
+
+        report = (
+            f"📊 *Ежедневный отчёт — {today}*\n\n"
+            f"{tunnel_icon} Сервер: {tunnel_text}\n"
+            f"📋 Задачи: {counts['done']} выполнено, {counts['pending']} в ожидании, {counts['failed']} ошибок"
+        )
+        if counts["pending_offline"]:
+            report += f", {counts['pending_offline']} оффлайн"
+
+        if task_lines:
+            report += "\n\n*Ожидают выполнения:*\n" + "\n".join(task_lines)
+        else:
+            report += "\n\n✨ Все задачи выполнены!"
+
+        await self._platform.send_message(self._chat_id, report)
+
+    # ── Internal helpers ───────────────────────────────────────────────────
+
+    async def _call_local_server(self, prompt: str) -> str:
+        async with httpx.AsyncClient(timeout=120.0) as client:
+            resp = await client.post(
+                f"{self._local_url}/v1/messages",
+                json={
+                    "model": "claude-opus-4-7",
+                    "max_tokens": 4096,
+                    "messages": [{"role": "user", "content": prompt}],
+                },
+                headers={"Content-Type": "application/json"},
+            )
+            data = resp.json()
+            return data.get("content", [{}])[0].get("text", "")
+
+    @staticmethod
+    def _format_health(status: HealthStatus) -> str:
+        tunnel = "🟢 онлайн" if status.tunnel_ok else f"🔴 недоступен ({status.error or 'timeout'})"
+        if status.log_fresh:
+            log = "🟢 свежий"
+        elif status.log_age_hours is not None:
+            log = f"🟡 устарел ({status.log_age_hours:.1f}ч)"
+        else:
+            log = "🔴 не найден"
+        return f"🏥 *Health Check*\n\nТуннель: {tunnel}\nЛог: {log}"
