@@ -145,9 +145,8 @@ class ManagerAgent:
                     headers=self._local_headers(),
                 )
                 resp.raise_for_status()
-                data = resp.json()
-                text = data.get("content", [{}])[0].get("text", "")
-                await self._platform.send_message(incoming.chat_id, text or "...")
+                text = self._parse_sse(resp.text)
+                await self._platform.send_message(incoming.chat_id, text or "...", parse_mode=None)
         except Exception as e:
             logger.error("CLAUDE_FORWARD failed: {}", type(e).__name__)
             await self._platform.send_message(
@@ -209,6 +208,25 @@ class ManagerAgent:
             headers["x-api-key"] = self._local_api_key
         return headers
 
+    @staticmethod
+    def _parse_sse(raw: str) -> str:
+        """Extract assembled text from an SSE stream (Anthropic format)."""
+        import json as _json
+        parts: list[str] = []
+        for line in raw.splitlines():
+            if not line.startswith("data:"):
+                continue
+            payload = line[5:].strip()
+            try:
+                evt = _json.loads(payload)
+            except Exception:
+                continue
+            if evt.get("type") == "content_block_delta":
+                delta = evt.get("delta", {})
+                if delta.get("type") == "text_delta":
+                    parts.append(delta.get("text", ""))
+        return "".join(parts)
+
     async def _call_local_server(self, prompt: str) -> str:
         async with httpx.AsyncClient(timeout=120.0) as client:
             resp = await client.post(
@@ -221,8 +239,7 @@ class ManagerAgent:
                 headers=self._local_headers(),
             )
             resp.raise_for_status()
-            data = resp.json()
-            return data.get("content", [{}])[0].get("text", "")
+            return self._parse_sse(resp.text)
 
     @staticmethod
     def _format_health(status: HealthStatus) -> str:
