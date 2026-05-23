@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
@@ -42,8 +42,11 @@ class TaskStore:
             self._load()
 
     def _load(self) -> None:
-        data = json.loads(self._path.read_text())
-        self._tasks = {d["id"]: Task(**d) for d in data}
+        try:
+            data = json.loads(self._path.read_text())
+            self._tasks = {d["id"]: Task(**d) for d in data}
+        except (json.JSONDecodeError, KeyError, TypeError):
+            self._tasks = {}
 
     def _save(self) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
@@ -84,12 +87,14 @@ class TaskStore:
     def get(self, task_id: str) -> Task | None:
         return self._tasks.get(task_id)
 
+    _IMMUTABLE_FIELDS = frozenset({"id", "created_at"})
+
     def update(self, task_id: str, **kwargs) -> Task | None:
         task = self._tasks.get(task_id)
         if task is None:
             return None
         for key, value in kwargs.items():
-            if hasattr(task, key):
+            if key not in self._IMMUTABLE_FIELDS and hasattr(task, key):
                 setattr(task, key, value)
         task.updated_at = _now()
         self._save()
