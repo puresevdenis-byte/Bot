@@ -29,10 +29,12 @@ class ManagerAgent:
         deepseek_api_key: str,
         log_path: Path,
         chat_id: str,
+        local_server_api_key: str = "",
     ) -> None:
         self._platform = platform
         self._store = task_store
         self._local_url = local_server_url.rstrip("/")
+        self._local_api_key = local_server_api_key
         self._chat_id = chat_id
         self._intent_router = IntentRouter(deepseek_api_key=deepseek_api_key)
         self._health_checker = HealthChecker(
@@ -140,7 +142,7 @@ class ManagerAgent:
                         "max_tokens": 1024,
                         "messages": [{"role": "user", "content": incoming.text or ""}],
                     },
-                    headers={"Content-Type": "application/json"},
+                    headers=self._local_headers(),
                 )
                 resp.raise_for_status()
                 data = resp.json()
@@ -201,6 +203,12 @@ class ManagerAgent:
 
     # ── Internal helpers ───────────────────────────────────────────────────
 
+    def _local_headers(self) -> dict[str, str]:
+        headers = {"Content-Type": "application/json"}
+        if self._local_api_key:
+            headers["x-api-key"] = self._local_api_key
+        return headers
+
     async def _call_local_server(self, prompt: str) -> str:
         async with httpx.AsyncClient(timeout=120.0) as client:
             resp = await client.post(
@@ -210,7 +218,7 @@ class ManagerAgent:
                     "max_tokens": 4096,
                     "messages": [{"role": "user", "content": prompt}],
                 },
-                headers={"Content-Type": "application/json"},
+                headers=self._local_headers(),
             )
             resp.raise_for_status()
             data = resp.json()

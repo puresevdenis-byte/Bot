@@ -41,6 +41,7 @@ async def main() -> None:
         deepseek_api_key=settings.deepseek_api_key,
         log_path=log_path,
         chat_id=settings.allowed_telegram_user_id,
+        local_server_api_key=settings.local_server_api_key,
     )
 
     scheduler = DailyScheduler(

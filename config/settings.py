@@ -142,6 +142,9 @@ class Settings(BaseSettings):
     manager_tz: str = Field(
         default="Europe/Moscow", validation_alias="MANAGER_TZ"
     )
+    local_server_api_key: str = Field(
+        default="", validation_alias="LOCAL_SERVER_API_KEY"
+    )
 
     # ==================== NVIDIA NIM Config ====================
     nvidia_nim_api_key: str = ""
