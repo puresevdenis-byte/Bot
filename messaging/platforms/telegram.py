@@ -229,6 +229,10 @@ class TelegramPlatform(MessagingPlatform):
             except (TimeoutError, NetworkError) as e:
                 if "Message is not modified" in str(e):
                     return None
+                if "Can't parse entities" in str(e) and kwargs.get("parse_mode"):
+                    logger.warning("Markdown failed (NetworkError), retrying without parse_mode")
+                    kwargs["parse_mode"] = None
+                    return await func(*args, **kwargs)
                 if attempt < max_retries - 1:
                     wait_time = 2**attempt  # 1s, 2s, 4s
                     logger.warning(
