@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.den.autossh-tunnel</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/autossh</string>
+    <string>-M</string>
+    <string>0</string>
+    <string>-N</string>
+    <string>-o</string>
+    <string>ServerAliveInterval=30</string>
+    <string>-o</string>
+    <string>ServerAliveCountMax=3</string>
+    <string>-o</string>
+    <string>ExitOnForwardFailure=yes</string>
+    <string>-R</string>
+    <string>18082:localhost:8082</string>
+    <string>root@89.127.196.174</string>
+  </array>
+
+  <!-- Auto-start on login -->
+  <key>RunAtLoad</key>
+  <true/>
+
+  <!-- Keep alive: restart if crashed or network dropped -->
+  <key>KeepAlive</key>
+  <true/>
+
+  <!-- Log output -->
+  <key>StandardOutPath</key>
+  <string>/tmp/autossh-tunnel.log</string>
+  <key>StandardErrorPath</key>
+  <string>/tmp/autossh-tunnel.err</string>
+</dict>
+</plist>

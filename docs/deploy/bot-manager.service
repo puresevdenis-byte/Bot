@@ -1,0 +1,14 @@
+[Unit]
+Description=free-claude-code Bot Manager
+After=network.target
+
+[Service]
+User=root
+WorkingDirectory=/root/free-claude-code
+ExecStart=/root/free-claude-code/.venv/bin/python -m manager
+Restart=always
+RestartSec=5
+EnvironmentFile=/root/free-claude-code/.env
+
+[Install]
+WantedBy=multi-user.target

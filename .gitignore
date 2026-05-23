@@ -12,3 +12,6 @@ debug-*.log
 .coverage
 llama_cache
 .smoke-results
+
+# Manager task data
+manager/tasks.json
