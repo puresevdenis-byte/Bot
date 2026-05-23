@@ -1,7 +1,6 @@
 """Standalone entry point for VPS deployment: python -m manager"""
 
 import asyncio
-import os
 from pathlib import Path
 
 from loguru import logger
@@ -23,7 +22,7 @@ async def main() -> None:
 
     manager_dir = Path(__file__).parent
     tasks_path = manager_dir / "tasks.json"
-    log_path = Path(os.getcwd()) / "server.log"
+    log_path = manager_dir / "server.log"
 
     task_store = TaskStore(path=tasks_path)
 
@@ -60,11 +59,14 @@ async def main() -> None:
     logger.info("Bot Manager is running. Press Ctrl+C to stop.")
     try:
         await asyncio.Event().wait()
-    except (KeyboardInterrupt, asyncio.CancelledError):
+    except asyncio.CancelledError:
         pass
     finally:
         logger.info("Shutting down Bot Manager...")
-        await scheduler.stop()
+        try:
+            await scheduler.stop()
+        except Exception:
+            logger.exception("scheduler.stop() failed during shutdown")
         await platform.stop()
         logger.info("Shutdown complete.")
 
