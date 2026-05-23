@@ -107,19 +107,20 @@ class ManagerAgent:
             await self._platform.send_message(chat_id, f"❌ Задача не найдена: {ref!r}")
             return
         self._store.update(task.id, status="in_progress")
-        await self._platform.send_message(chat_id, f"🔄 Запускаю субагента: *{task.title}*")
         try:
             result = await self._call_local_server(task.title)
-            self._store.update(task.id, status="done", result=result[:500] if result else "ok")
-            await self._platform.send_message(
-                chat_id, f"✅ *{task.title}*\n\n{result[:1000] if result else 'Готово'}"
-            )
         except Exception as e:
+            logger.error("EXECUTE_TASK failed for {!r}: {}: {}", task.title, type(e).__name__, e)
             self._store.update(task.id, status="pending_offline", result=str(e))
             await self._platform.send_message(
                 chat_id,
                 f"📵 Локальный сервер недоступен. Задача *{task.title}* переведена в `pending_offline`.",
             )
+            return
+        self._store.update(task.id, status="done", result=result[:500] if result else "ok")
+        await self._platform.send_message(
+            chat_id, f"✅ *{task.title}*\n\n{result[:1000] if result else 'Готово'}"
+        )
 
     async def _handle_health_check(self, chat_id: str, params: dict) -> None:
         status = await self._health_checker.check()
@@ -137,10 +138,11 @@ class ManagerAgent:
                     json={
                         "model": "claude-opus-4-7",
                         "max_tokens": 1024,
-                        "messages": [{"role": "user", "content": incoming.text}],
+                        "messages": [{"role": "user", "content": incoming.text or ""}],
                     },
                     headers={"Content-Type": "application/json"},
                 )
+                resp.raise_for_status()
                 data = resp.json()
                 text = data.get("content", [{}])[0].get("text", "")
                 await self._platform.send_message(incoming.chat_id, text or "...")
@@ -154,43 +156,48 @@ class ManagerAgent:
 
     async def daily_check(self) -> None:
         """Run full health + task summary and send report to configured chat_id."""
-        health = await self._health_checker.check()
+        try:
+            health = await self._health_checker.check()
 
-        counts: dict[str, int] = {}
-        for status in ("pending", "in_progress", "done", "failed", "pending_offline"):
-            counts[status] = len(self._store.list(status=status))  # type: ignore
+            # Auto-create agent task first (before counting)
+            if not health.tunnel_ok:
+                existing = self._store.resolve_ref("Восстановить соединение")
+                if not existing:
+                    self._store.add(
+                        title="Восстановить соединение с локальным сервером",
+                        priority="high",
+                        source="agent",
+                    )
 
-        # Auto-create agent task if tunnel is down
-        if not health.tunnel_ok:
-            existing = self._store.resolve_ref("Восстановить соединение")
-            if not existing:
-                self._store.add(
-                    title="Восстановить соединение с локальным сервером",
-                    priority="high",
-                    source="agent",
-                )
+            # Snapshot state once, after any auto-creation
+            counts: dict[str, int] = {}
+            for status in ("pending", "in_progress", "done", "failed", "pending_offline"):
+                counts[status] = len(self._store.list(status=status))  # type: ignore
 
-        today = datetime.now(timezone.utc).strftime("%-d %B")
-        tunnel_icon = "🟢" if health.tunnel_ok else "🔴"
-        tunnel_text = "онлайн" if health.tunnel_ok else f"недоступен ({health.error or 'timeout'})"
+            pending_tasks = self._store.list(status="pending")
 
-        pending_tasks = self._store.list(status="pending")
-        task_lines = [f"• [{t.priority}] {t.title}" for t in pending_tasks]
+            today = datetime.now(timezone.utc).strftime("%-d %B")
+            tunnel_icon = "🟢" if health.tunnel_ok else "🔴"
+            tunnel_text = "онлайн" if health.tunnel_ok else f"недоступен ({health.error or 'timeout'})"
 
-        report = (
-            f"📊 *Ежедневный отчёт — {today}*\n\n"
-            f"{tunnel_icon} Сервер: {tunnel_text}\n"
-            f"📋 Задачи: {counts['done']} выполнено, {counts['pending']} в ожидании, {counts['failed']} ошибок"
-        )
-        if counts["pending_offline"]:
-            report += f", {counts['pending_offline']} оффлайн"
+            task_lines = [f"• [{t.priority}] {t.title}" for t in pending_tasks]
 
-        if task_lines:
-            report += "\n\n*Ожидают выполнения:*\n" + "\n".join(task_lines)
-        else:
-            report += "\n\n✨ Все задачи выполнены!"
+            report = (
+                f"📊 *Ежедневный отчёт — {today}*\n\n"
+                f"{tunnel_icon} Сервер: {tunnel_text}\n"
+                f"📋 Задачи: {counts['done']} выполнено, {counts['pending']} в ожидании, {counts['failed']} ошибок"
+            )
+            if counts["pending_offline"]:
+                report += f", {counts['pending_offline']} оффлайн"
 
-        await self._platform.send_message(self._chat_id, report)
+            if task_lines:
+                report += "\n\n*Ожидают выполнения:*\n" + "\n".join(task_lines)
+            else:
+                report += "\n\n✨ Все задачи выполнены!"
+
+            await self._platform.send_message(self._chat_id, report)
+        except Exception as e:
+            logger.error("daily_check failed: {}: {}", type(e).__name__, e)
 
     # ── Internal helpers ───────────────────────────────────────────────────
 
@@ -205,6 +212,7 @@ class ManagerAgent:
                 },
                 headers={"Content-Type": "application/json"},
             )
+            resp.raise_for_status()
             data = resp.json()
             return data.get("content", [{}])[0].get("text", "")
 
