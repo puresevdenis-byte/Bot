@@ -130,6 +130,19 @@ class Settings(BaseSettings):
         default=1.0, validation_alias="MESSAGING_RATE_WINDOW"
     )
 
+    # ==================== Manager Agent ====================
+    # Valid: "local" | "vps"
+    deploy_mode: str = Field(default="local", validation_alias="DEPLOY_MODE")
+    local_server_url: str = Field(
+        default="http://localhost:8082", validation_alias="LOCAL_SERVER_URL"
+    )
+    manager_daily_time: str = Field(
+        default="09:00", validation_alias="MANAGER_DAILY_TIME"
+    )
+    manager_tz: str = Field(
+        default="Europe/Moscow", validation_alias="MANAGER_TZ"
+    )
+
     # ==================== NVIDIA NIM Config ====================
     nvidia_nim_api_key: str = ""
 
